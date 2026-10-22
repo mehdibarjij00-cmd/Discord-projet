@@ -180,7 +180,6 @@ Les événements Socket.IO utilisés :
 ## 👨‍💻 Auteurs
 
 - **ELMehdi Barjij** — [@mehdibarjij00-cmd](https://github.com/mehdibarjij00-cmd)
-- **MOUSSA KABA**
 
 ---
 
