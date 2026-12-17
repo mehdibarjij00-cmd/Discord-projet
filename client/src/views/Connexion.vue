@@ -1,5 +1,6 @@
 <script setup>
-import { ref, reactive } from 'vue';
+import { ref, reactive, onMounted } from 'vue';
+import { API } from '../api';
 
 // SweetAlert2 chargé via CDN dans index.html
 const Swal = window.Swal;
@@ -8,6 +9,19 @@ const emit = defineEmits(['login-success']);
 
 const isLoginMode = ref(true);
 const isLoading   = ref(false);
+const isWaking    = ref(false); // le serveur gratuit dort après une période sans visite
+
+// Compte public, recréé par le serveur à chaque démarrage
+const DEMO = { email: 'demo@arenalink.demo', password: 'demo123' };
+
+// Réveille le serveur dès l'ouverture de la page
+onMounted(() => { fetch(`${API}/`).catch(() => {}); });
+
+const loginAsDemo = () => {
+  form.email    = DEMO.email;
+  form.password = DEMO.password;
+  handleSubmit();
+};
 
 const form = reactive({
   username:        '',
@@ -24,12 +38,12 @@ const toggleMode = () => {
 
 const handleSubmit = async () => {
   isLoading.value = true;
+  const wakeTimer = setTimeout(() => { isWaking.value = true; }, 3000);
   try {
     if (isLoginMode.value) {
       // ── CONNEXION ──────────────────────────────────────
-      // const response = await fetch(`${import.meta.env.VITE_API_URL}/api/groups/${id}`, { ... });
-          const res = await fetch(`${import.meta.env.VITE_API_URL}/api/login`, 
-        { method:  'POST',
+      const res = await fetch(`${API}/api/login`, {
+        method:  'POST',
         headers: { 'Content-Type': 'application/json' },
         body:    JSON.stringify({ email: form.email, password: form.password }),
       });
@@ -46,6 +60,8 @@ const handleSubmit = async () => {
         });
         return;
       }
+
+      localStorage.setItem('token', data.token);
 
       Swal.fire({
         icon:               'success',
@@ -71,8 +87,7 @@ const handleSubmit = async () => {
         return;
       }
 
-      const res = await fetch(`${import.meta.env.VITE_API_URL}/api/register`, 
-      {
+      const res = await fetch(`${API}/api/register`, {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
         body:    JSON.stringify({ username: form.username, email: form.email, password: form.password }),
@@ -104,13 +119,15 @@ const handleSubmit = async () => {
     Swal.fire({
       icon:               'error',
       title:              'Serveur inaccessible',
-      html:               'Vérifie que ton backend Node.js tourne bien  </b>.',
+      text:               'Le serveur ne répond pas encore. Réessaie dans une minute.',
       background:         '#111827',
       color:              '#f9fafb',
       confirmButtonColor: '#6366f1',
     });
   } finally {
+    clearTimeout(wakeTimer);
     isLoading.value = false;
+    isWaking.value  = false;
   }
 };
 </script>
@@ -159,7 +176,7 @@ const handleSubmit = async () => {
             v-model="form.email"
             type="email"
             required
-            placeholder="joueur@email.com"
+            :placeholder="isLoginMode ? DEMO.email : 'joueur@email.com'"
             class="w-full px-4 py-3 bg-gray-950 border border-gray-700 rounded-xl focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/50 transition-all text-gray-100 placeholder-gray-600 text-sm"
           />
         </div>
@@ -171,7 +188,7 @@ const handleSubmit = async () => {
             v-model="form.password"
             type="password"
             required
-            placeholder="••••••••"
+            :placeholder="isLoginMode ? DEMO.password : '6 caractères minimum'"
             class="w-full px-4 py-3 bg-gray-950 border border-gray-700 rounded-xl focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/50 transition-all text-gray-100 placeholder-gray-600 text-sm"
           />
         </div>
@@ -202,7 +219,20 @@ const handleSubmit = async () => {
           </svg>
           {{ isLoading ? 'Chargement…' : (isLoginMode ? 'Se connecter' : 'Créer mon compte') }}
         </button>
+        <p v-if="isWaking" role="status" class="text-center text-xs text-amber-300">
+          Le serveur se réveille, ça peut prendre une minute.
+        </p>
       </form>
+
+      <button
+        v-if="isLoginMode"
+        type="button"
+        :disabled="isLoading"
+        @click="loginAsDemo"
+        class="w-full py-3 mt-3 border border-gray-700 hover:border-indigo-500 disabled:opacity-60 disabled:cursor-not-allowed text-gray-100 font-bold rounded-xl transition-all text-sm"
+      >
+        Essayer avec le compte démo
+      </button>
 
       <!-- Bascule connexion / inscription -->
       <div class="mt-6 text-center text-sm text-gray-400">

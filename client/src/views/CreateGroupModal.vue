@@ -1,4 +1,5 @@
 <script setup>
+import { API } from '../api';
 import { ref } from 'vue';
 
 const props = defineProps({
@@ -29,7 +30,7 @@ const handleCreate = async () => {
 
   try {
     console.log('[CreateGroup] fetch start');
-    const response = await fetch(`${import.meta.env.VITE_API_URL}/api/groups/create`, {
+    const response = await fetch(`${API}/api/groups/create`, {
     method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

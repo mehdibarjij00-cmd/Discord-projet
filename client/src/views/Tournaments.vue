@@ -9,7 +9,7 @@ const props = defineProps({
 const emit = defineEmits(['close', 'play-match']);
 
 const Swal = window.Swal;
-const API = import.meta.env.VITE_API_URL;
+import { API } from '../api';
 // ── State ──
 const tournaments = ref([]);
 const loading = ref(false);

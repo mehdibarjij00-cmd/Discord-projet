@@ -8,7 +8,7 @@ const props = defineProps({
 const emit = defineEmits(['close', 'updated', 'left', 'deleted']);
 
 const Swal = window.Swal;
-const API = import.meta.env.VITE_API_URL;
+import { API } from '../api';
 const tab = ref('general'); // general | members | bans
 
 // ── Helpers ──

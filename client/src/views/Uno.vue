@@ -1,4 +1,5 @@
 <script setup>
+import { API } from '../api';
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue';
 import { io } from 'socket.io-client';
 
@@ -22,7 +23,7 @@ const emit = defineEmits(['quit', 'win', 'loss']);
 let socket = props.socket;
 let ownsSocket = false;
 if (!socket) {
-socket = io(import.meta.env.VITE_API_URL);
+socket = io(API);
   ownsSocket = true;
 }
 

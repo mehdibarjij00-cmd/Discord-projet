@@ -1,4 +1,5 @@
 <script setup>
+import { API } from '../api';
 import { ref, nextTick, onMounted, onUnmounted, computed, watch } from 'vue';
 import { io } from 'socket.io-client';
 import Uno from './Uno.vue';
@@ -319,7 +320,7 @@ let socket = null;
 
 onMounted(() => {
   initPlayer();
-socket = io(import.meta.env.VITE_API_URL);
+socket = io(API);
 
   socket.on('game-status', (data) => {
     if (data.status === 'ready') {

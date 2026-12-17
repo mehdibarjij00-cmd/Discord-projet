@@ -7,8 +7,7 @@ const props = defineProps({
 const emit = defineEmits(['close', 'joined']);
 
 const Swal = window.Swal;
-const API = import.meta.env.VITE_API_URL;
-// const API  = '${import.meta.env.VITE_API_URL}';
+import { API } from '../api';
 const code    = ref('');
 const joining = ref(false);
 const errMsg  = ref('');

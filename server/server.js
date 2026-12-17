@@ -2,7 +2,7 @@
 // ArenaLink — Serveur (Groupes, Tournois, UNO)
 // =====================================================
 // Lancement : node server.js
-// Dépendances : npm install socket.io
+// Stockage : PostgreSQL si DATABASE_URL est défini, sinon fichiers JSON
 // =====================================================
 
 const http   = require('http');
@@ -11,36 +11,18 @@ const path   = require('path');
 const crypto = require('crypto');
 const { Server } = require('socket.io');
 
-// ── Persistance ───────────────────────────────────────
-const DATA_DIR         = path.join(__dirname, 'data');
-const UPLOADS_DIR      = path.join(DATA_DIR, 'uploads');
-const GROUPS_FILE      = path.join(DATA_DIR, 'groups.json');
-const USERS_FILE       = path.join(DATA_DIR, 'users.json');
-const TOURNAMENTS_FILE = path.join(DATA_DIR, 'tournaments.json');
-const DMS_FILE         = path.join(DATA_DIR, 'dms.json');
+const bcrypt = require('bcryptjs');
+const store  = require('./store');
+const { prepareDemo } = require('./demo');
 
+// ── Persistance (voir store.js) ───────────────────────
+const UPLOADS_DIR = path.join(store.DATA_DIR, 'uploads');
+const { users, groups, tournaments, dms, leaderboard } = store.state;
 
-if (!fs.existsSync(DATA_DIR))    fs.mkdirSync(DATA_DIR);
-if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR);
-
-const loadJSON = (file, fallback) => {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
-  catch { return fallback; }
-};
-const saveJSON = (file, data) => {
-  try { fs.writeFileSync(file, JSON.stringify(data, null, 2)); }
-  catch (e) { console.error(`[💾] Erreur ${file}:`, e.message); }
-};
-
-const users       = loadJSON(USERS_FILE, {});
-const groups      = loadJSON(GROUPS_FILE, {});
-const tournaments = loadJSON(TOURNAMENTS_FILE, {});
-const dms         = loadJSON(DMS_FILE, {});
-
-const persistGroups      = () => saveJSON(GROUPS_FILE, groups);
-const persistUsers       = () => saveJSON(USERS_FILE, users);
-const persistTournaments = () => saveJSON(TOURNAMENTS_FILE, tournaments);
-const persistDms         = () => saveJSON(DMS_FILE, dms); 
+const persistGroups      = () => store.persist('groups');
+const persistUsers       = () => store.persist('users');
+const persistTournaments = () => store.persist('tournaments');
+const persistDms         = () => store.persist('dms');
 
 // ── Utils ─────────────────────────────────────────────
 const makeAvatar = (seed) =>
@@ -61,6 +43,35 @@ const genInviteCode = () => {
 const findUserById = (id) =>
   Object.values(users).find(u => String(u.id) === String(id));
 
+const normalizeEmail = (email) => String(email || '').trim().toLowerCase();
+
+const findUserByEmail = (email) =>
+  Object.values(users).find(u => normalizeEmail(u.email) === normalizeEmail(email));
+
+// Vérifie le mot de passe. Les anciens comptes en clair sont hachés à la connexion.
+const checkPassword = async (user, password) => {
+  if (/^\$2[aby]\$/.test(user.password)) return bcrypt.compare(password, user.password);
+  if (user.password !== password) return false;
+  user.password = await bcrypt.hash(password, 10);
+  persistUsers();
+  return true;
+};
+
+// Jeton de session remis à la connexion
+const openSession = (user) => {
+  if (!user.session) { user.session = crypto.randomBytes(32).toString('hex'); persistUsers(); }
+  return user.session;
+};
+const findUserBySession = (token) =>
+  token ? Object.values(users).find(u => u.session === token) : undefined;
+
+const sessionUser = (u) => ({
+  id: u.id, username: u.username, name: u.username, email: u.email,
+  avatar: u.avatar, avatarStyle: u.avatarStyle || 'avataaars',
+  avatarSeed: u.avatarSeed || u.username, bio: u.bio || '',
+  elo: u.elo, wins: u.wins, losses: u.losses,
+});
+
 const getInitials = (name) =>
   name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase() || 'GP';
 
@@ -73,7 +84,6 @@ const ensureGroupShape = (g) => {
   if (typeof g.chatLocked !== 'boolean') g.chatLocked = false;
   if (!g.inviteCode) g.inviteCode = genInviteCode();
 };
-Object.values(groups).forEach(ensureGroupShape);
 
 const publicGroup = (g) => ({
   id: g.id,
@@ -92,7 +102,12 @@ const publicGroup = (g) => ({
 // ── Parsers ───────────────────────────────────────────
 const parseBody = (req) => new Promise((resolve, reject) => {
   let body = '';
-  req.on('data', c => body += c);
+  let size = 0;
+  req.on('data', c => {
+    size += c.length;
+    if (size > 1024 * 1024) { reject(new Error('Requête trop volumineuse')); return req.destroy(); }
+    body += c;
+  });
   req.on('end', () => {
     try { resolve(JSON.parse(body || '{}')); }
     catch { reject(new Error('JSON invalide')); }
@@ -261,7 +276,7 @@ const checkTournamentEnd = (tournament) => {
 // =====================================================
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin',  '*');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
 
@@ -282,91 +297,90 @@ const server = http.createServer(async (req, res) => {
 
   res.setHeader('Content-Type', 'application/json');
 
+  if (req.url === '/') return res.end(JSON.stringify({ status:'ok' }));
+
+  // ───── Session : toute l'API demande un compte, sauf inscription et connexion ─────
+  const isPublic = ['/api/register', '/api/login'].includes(req.url);
+  const actor    = findUserBySession((req.headers.authorization || '').replace(/^Bearer /, ''));
+  if (!isPublic && req.url.startsWith('/api/') && !actor) {
+    res.writeHead(401); return res.end(JSON.stringify({ error:'Session expirée, reconnecte-toi.' }));
+  }
+  if (req.method !== 'GET' && req.url !== '/api/upload') {
+    try { req.body = await parseBody(req) || {}; }
+    catch { res.writeHead(400); return res.end(JSON.stringify({ error:'Requête invalide.' })); }
+    // On ne peut agir qu'en son propre nom
+    const declared = ['userId', 'creatorId', 'adminId', 'ownerId', 'organizerId']
+      .map(k => req.body[k]).filter(v => v !== undefined && v !== null);
+    if (!isPublic && declared.some(id => String(id) !== String(actor.id))) {
+      res.writeHead(403); return res.end(JSON.stringify({ error:'Action non autorisée.' }));
+    }
+  }
+
   // ═════════════════ AUTH ═════════════════
   if (req.method === 'POST' && req.url === '/api/register') {
     try {
-      const { username, email, password } = await parseBody(req);
+      const body     = req.body;
+      const username = String(body.username || '').trim();
+      const email    = normalizeEmail(body.email);
+      const password = String(body.password || '');
       if (!username || !email || !password) {
         res.writeHead(400); return res.end(JSON.stringify({ error:'Tous les champs sont requis.' }));
       }
-      if (password.length < 3) {
-        res.writeHead(400); return res.end(JSON.stringify({ error:'Mot de passe trop court (3 min).' }));
+      if (password.length < 6) {
+        res.writeHead(400); return res.end(JSON.stringify({ error:'Mot de passe trop court (6 caractères minimum).' }));
       }
-      if (users[email]) {
+      // Le hachage est asynchrone : il passe avant les contrôles d'unicité
+      const hash = await bcrypt.hash(password, 10);
+      if (findUserByEmail(email)) {
         res.writeHead(409); return res.end(JSON.stringify({ error:'Email déjà utilisé.' }));
       }
       if (Object.values(users).find(u => u.username.toLowerCase() === username.toLowerCase())) {
         res.writeHead(409); return res.end(JSON.stringify({ error:'Pseudo déjà pris.' }));
       }
-      // users[email] = {
-      //   id: Date.now().toString(),
-      //   username, email, password,
-      //   avatar: makeAvatar(username),
-      //   elo:1000, wins:0, losses:0,
-      // };
-
       users[email] = {
-        id: Date.now().toString(),
-        username, email, password,
+        id: genId(),
+        username, email, password: hash,
         avatar:      makeAvatar(username),
         avatarStyle: 'avataaars',
         avatarSeed:  username,
         bio:         '',
         elo:1000, wins:0, losses:0,
       };
-
-
-
-
-
-
-      // 
       persistUsers();
+      // On ne confirme l'inscription qu'une fois le compte vraiment enregistré
+      if (!(await store.flush())) {
+        delete users[email];
+        persistUsers();
+        res.writeHead(503); return res.end(JSON.stringify({ error:'Enregistrement impossible, réessaie dans un instant.' }));
+      }
       res.writeHead(201); return res.end(JSON.stringify({ message:'Compte créé !' }));
-    } catch { res.writeHead(500); return res.end(JSON.stringify({ error:'Erreur serveur.' })); }
+    } catch (e) {
+      console.error('POST /api/register :', e.message);
+      res.writeHead(500); return res.end(JSON.stringify({ error:'Erreur serveur.' }));
+    }
   }
-// login 
+
   if (req.method === 'POST' && req.url === '/api/login') {
     try {
-      const { email, password } = await parseBody(req);
-      const user = users[email];
-      if (!user || user.password !== password) {
+      const { email, password } = req.body;
+      const user = findUserByEmail(email);
+      if (!user || !(await checkPassword(user, String(password || '')))) {
         res.writeHead(401); return res.end(JSON.stringify({ error:'Email ou mot de passe incorrect.' }));
       }
-        console.log('[POST /login] RENVOIE user:', {
-        username: user.username,
-        avatar: user.avatar?.slice(0, 80),
-        avatarStyle: user.avatarStyle,
-        avatarSeed: user.avatarSeed,   });
-
-
       res.writeHead(200);
-
-        return res.end(JSON.stringify({
-        message: 'Connexion réussie',
-        user: {
-          id:          user.id,
-          username:    user.username,
-          name:        user.name || user.username,
-          email:       user.email,
-          avatar:      user.avatar,
-          avatarStyle: user.avatarStyle || 'avataaars',
-          avatarSeed:  user.avatarSeed  || user.username,
-          bio:         user.bio || '',
-          elo:         user.elo,
-          wins:        user.wins,
-          losses:      user.losses,
-              },
-            }));
-          } catch { res.writeHead(500); return res.end(JSON.stringify({ error:'Erreur serveur.' })); }
-        }
-    
+      return res.end(JSON.stringify({ message:'Connexion réussie', token: openSession(user), user: sessionUser(user) }));
+    } catch (e) {
+      console.error('POST /api/login :', e.message);
+      res.writeHead(500); return res.end(JSON.stringify({ error:'Erreur serveur.' }));
+    }
+  }
 
   // ═════════════════ GROUPES ═════════════════
 
   // GET /api/groups/user/:userId → groupes où le user est membre
   if (req.method === 'GET' && req.url.startsWith('/api/groups/user/')) {
     const userId = req.url.split('/').pop();
+    if (userId !== String(actor.id)) { res.writeHead(403); return res.end(JSON.stringify({ error:'Action non autorisée.' })); }
     const userGroups = Object.values(groups)
       .filter(g => g.members.some(m => String(m.id) === String(userId)))
       .map(publicGroup);
@@ -377,7 +391,7 @@ const server = http.createServer(async (req, res) => {
   // POST /api/groups/create
   if (req.method === 'POST' && req.url === '/api/groups/create') {
     try {
-      const { name, type, creatorId } = await parseBody(req);
+      const { name, type, creatorId } = req.body;
       if (!name?.trim() || !creatorId) {
         res.writeHead(400); return res.end(JSON.stringify({ error:'Nom et créateur requis.' }));
       }
@@ -411,7 +425,7 @@ const server = http.createServer(async (req, res) => {
   // POST /api/groups/join → rejoindre via code
   if (req.method === 'POST' && req.url === '/api/groups/join') {
     try {
-      const { code, userId } = await parseBody(req);
+      const { code, userId } = req.body;
       if (!code || !userId) {
         res.writeHead(400); return res.end(JSON.stringify({ error:'Code et userId requis.' }));
       }
@@ -448,7 +462,7 @@ const server = http.createServer(async (req, res) => {
   const leaveMatch = req.url.match(/^\/api\/groups\/([^/]+)\/leave$/);
   if (req.method === 'POST' && leaveMatch) {
     try {
-      const { userId } = await parseBody(req);
+      const { userId } = req.body;
       const group = groups[leaveMatch[1]];
       if (!group) {
         res.writeHead(404); return res.end(JSON.stringify({ error:'Groupe introuvable.' }));
@@ -487,7 +501,7 @@ const server = http.createServer(async (req, res) => {
   const updateMatch = req.url.match(/^\/api\/groups\/([^/]+)\/update$/);
   if (req.method === 'POST' && updateMatch) {
     try {
-      const { userId, name, logo, chatLocked, regenerateCode } = await parseBody(req);
+      const { userId, name, logo, chatLocked, regenerateCode } = req.body;
       const group = groups[updateMatch[1]];
       if (!group) {
         res.writeHead(404); return res.end(JSON.stringify({ error:'Groupe introuvable.' }));
@@ -522,7 +536,7 @@ const server = http.createServer(async (req, res) => {
   const kickMatch = req.url.match(/^\/api\/groups\/([^/]+)\/kick$/);
   if (req.method === 'POST' && kickMatch) {
     try {
-      const { adminId, targetId } = await parseBody(req);
+      const { adminId, targetId } = req.body;
       const group = groups[kickMatch[1]];
       if (!group) {
         res.writeHead(404); return res.end(JSON.stringify({ error:'Groupe introuvable.' }));
@@ -557,7 +571,7 @@ const server = http.createServer(async (req, res) => {
   const banMatch = req.url.match(/^\/api\/groups\/([^/]+)\/ban$/);
   if (req.method === 'POST' && banMatch) {
     try {
-      const { adminId, targetId } = await parseBody(req);
+      const { adminId, targetId } = req.body;
       const group = groups[banMatch[1]];
       if (!group) {
         res.writeHead(404); return res.end(JSON.stringify({ error:'Groupe introuvable.' }));
@@ -594,7 +608,7 @@ const server = http.createServer(async (req, res) => {
   const unbanMatch = req.url.match(/^\/api\/groups\/([^/]+)\/unban$/);
   if (req.method === 'POST' && unbanMatch) {
     try {
-      const { adminId, targetId } = await parseBody(req);
+      const { adminId, targetId } = req.body;
       const group = groups[unbanMatch[1]];
       if (!group) {
         res.writeHead(404); return res.end(JSON.stringify({ error:'Groupe introuvable.' }));
@@ -614,7 +628,7 @@ const server = http.createServer(async (req, res) => {
   const promoteMatch = req.url.match(/^\/api\/groups\/([^/]+)\/promote$/);
   if (req.method === 'POST' && promoteMatch) {
     try {
-      const { ownerId, targetId } = await parseBody(req);
+      const { ownerId, targetId } = req.body;
       const group = groups[promoteMatch[1]];
       if (!group) {
         res.writeHead(404); return res.end(JSON.stringify({ error:'Groupe introuvable.' }));
@@ -646,7 +660,7 @@ const server = http.createServer(async (req, res) => {
   const demoteMatch = req.url.match(/^\/api\/groups\/([^/]+)\/demote$/);
   if (req.method === 'POST' && demoteMatch) {
     try {
-      const { ownerId, targetId } = await parseBody(req);
+      const { ownerId, targetId } = req.body;
       const group = groups[demoteMatch[1]];
       if (!group) {
         res.writeHead(404); return res.end(JSON.stringify({ error:'Groupe introuvable.' }));
@@ -669,7 +683,7 @@ const server = http.createServer(async (req, res) => {
   const delMatch = req.url.match(/^\/api\/groups\/([^/]+)$/);
   if (req.method === 'DELETE' && delMatch) {
     try {
-      const { userId } = await parseBody(req);
+      const { userId } = req.body;
       const group = groups[delMatch[1]];
       if (!group) {
         res.writeHead(404); return res.end(JSON.stringify({ error:'Groupe introuvable.' }));
@@ -692,53 +706,24 @@ const server = http.createServer(async (req, res) => {
     if (!group) {
       res.writeHead(404); return res.end(JSON.stringify({ error:'Groupe introuvable.' }));
     }
+    if (!group.members.some(m => String(m.id) === String(actor.id))) { res.writeHead(403); return res.end(JSON.stringify({ error:'Action non autorisée.' })); }
     res.writeHead(200);
     return res.end(JSON.stringify({ messages: group.messages || [] }));
   }
 
 
-// PUT /api/profile mise à jour profil (avatar, bio, name)
-if (req.method === 'PUT' && req.url === '/api/profile') {
-  const { userId, name, avatar, avatarStyle, avatarSeed, bio } = await parseBody(req);
-    console.log('[PUT /profile] REÇU:', { userId, name, avatarStyle, avatarSeed, avatar: avatar?.slice(0, 80) });
-  try {
-    // const { userId, name, avatar, avatarStyle, avatarSeed, bio } = await parseBody(req);
-    console.log('[PUT /profile] REÇU:', { userId, name, avatarStyle, avatarSeed });
-
-    if (!userId) {
-      res.writeHead(400);
-      return res.end(JSON.stringify({ error: 'userId requis.' }));
-    }
-    const user = findUserById(userId);
-    if (!user) {
-      res.writeHead(404);
-      return res.end(JSON.stringify({ error: 'Utilisateur introuvable.' }));
-    }
-
-    // Vérif unicité du pseudo si changé
-    if (name && name.trim() && name.trim() !== user.username) {
-      const taken = Object.values(users).find(u =>
-        String(u.id) !== String(userId) &&
-        u.username.toLowerCase() === name.trim().toLowerCase()
-      );
-      if (taken) {
-        res.writeHead(409);
-        return res.end(JSON.stringify({ error: 'Pseudo déjà pris.' }));
-      }
-      user.username = name.trim();
-    }
-    // ===============================
-    // ==  // ═════════════════ DIRECT MESSAGES (DMs) ═════════════════
+  // ═════════════════ MESSAGES PRIVÉS ═════════════════
 
   // GET /api/dms/:userId → Liste des conversations d'un utilisateur
   const dmsListMatch = req.url.match(/^\/api\/dms\/([^/]+)$/);
   if (req.method === 'GET' && dmsListMatch) {
     const userId = dmsListMatch[1];
+    if (userId !== String(actor.id)) { res.writeHead(403); return res.end(JSON.stringify({ error:'Action non autorisée.' })); }
     const conversations = [];
     
     for (const [convId, messages] of Object.entries(dms)) {
-      if (convId.includes(userId) && messages.length > 0) {
-        const ids = convId.split('_');
+      const ids = convId.split('_');
+      if (ids.includes(userId) && messages.length > 0) {
         const otherId = ids[0] === userId ? ids[1] : ids[0];
         const otherUser = findUserById(otherId);
         
@@ -766,6 +751,7 @@ if (req.method === 'PUT' && req.url === '/api/profile') {
   const dmHistMatch = req.url.match(/^\/api\/dms\/([^/]+)\/([^/]+)$/);
   if (req.method === 'GET' && dmHistMatch) {
     const userId = dmHistMatch[1];
+    if (userId !== String(actor.id)) { res.writeHead(403); return res.end(JSON.stringify({ error:'Action non autorisée.' })); }
     const otherId = dmHistMatch[2];
     
     // ID unique : toujours trié alphabétiquement (ex: "id1_id2")
@@ -784,12 +770,33 @@ if (req.method === 'PUT' && req.url === '/api/profile') {
     }));
   }
 
+// PUT /api/profile mise à jour profil (avatar, bio, name)
+if (req.method === 'PUT' && req.url === '/api/profile') {
+  const { userId, name, avatar, avatarStyle, avatarSeed, bio } = req.body;
+  try {
 
+    if (!userId) {
+      res.writeHead(400);
+      return res.end(JSON.stringify({ error: 'userId requis.' }));
+    }
+    const user = findUserById(userId);
+    if (!user) {
+      res.writeHead(404);
+      return res.end(JSON.stringify({ error: 'Utilisateur introuvable.' }));
+    }
 
-
-
-
-
+    // Vérif unicité du pseudo si changé
+    if (name && name.trim() && name.trim() !== user.username) {
+      const taken = Object.values(users).find(u =>
+        String(u.id) !== String(userId) &&
+        u.username.toLowerCase() === name.trim().toLowerCase()
+      );
+      if (taken) {
+        res.writeHead(409);
+        return res.end(JSON.stringify({ error: 'Pseudo déjà pris.' }));
+      }
+      user.username = name.trim();
+    }
     // Mise à jour des propriétés d'avatar
 
     if (typeof avatarStyle === 'string') user.avatarStyle = avatarStyle;
@@ -802,12 +809,6 @@ if (req.method === 'PUT' && req.url === '/api/profile') {
       user.avatar = avatar;
     }
 
-      console.log('[PUT /profile] AVANT SAVE user en DB:', {
-      username: user.username,
-      avatar: user.avatar?.slice(0, 80),
-      avatarStyle: user.avatarStyle,
-      avatarSeed: user.avatarSeed,
-    });
     persistUsers();
 
     // Propager le nouvel avatar/nom dans les groupes où il est membre
@@ -877,7 +878,7 @@ if (req.method === 'PUT' && req.url === '/api/profile') {
   // POST /api/tournaments/create
   if (req.method === 'POST' && req.url === '/api/tournaments/create') {
     try {
-      const { name, gameId, format, maxPlayers, organizerId, groupId } = await parseBody(req);
+      const { name, gameId, format, maxPlayers, organizerId, groupId } = req.body;
       if (!name?.trim() || !gameId || !format || !maxPlayers || !organizerId) {
         res.writeHead(400); return res.end(JSON.stringify({ error:'Tous les champs sont requis.' }));
       }
@@ -932,7 +933,7 @@ if (req.method === 'PUT' && req.url === '/api/profile') {
   const tJoinMatch = req.url.match(/^\/api\/tournaments\/([^/]+)\/join$/);
   if (req.method === 'POST' && tJoinMatch) {
     try {
-      const { userId } = await parseBody(req);
+      const { userId } = req.body;
       const t = tournaments[tJoinMatch[1]];
       if (!t) {
         res.writeHead(404); return res.end(JSON.stringify({ error:'Tournoi introuvable.' }));
@@ -968,7 +969,7 @@ if (req.method === 'PUT' && req.url === '/api/profile') {
   const tLeaveMatch = req.url.match(/^\/api\/tournaments\/([^/]+)\/leave$/);
   if (req.method === 'POST' && tLeaveMatch) {
     try {
-      const { userId } = await parseBody(req);
+      const { userId } = req.body;
       const t = tournaments[tLeaveMatch[1]];
       if (!t) {
         res.writeHead(404); return res.end(JSON.stringify({ error:'Tournoi introuvable.' }));
@@ -988,7 +989,7 @@ if (req.method === 'PUT' && req.url === '/api/profile') {
   const tStartMatch = req.url.match(/^\/api\/tournaments\/([^/]+)\/start$/);
   if (req.method === 'POST' && tStartMatch) {
     try {
-      const { userId } = await parseBody(req);
+      const { userId } = req.body;
       const t = tournaments[tStartMatch[1]];
       if (!t) {
         res.writeHead(404); return res.end(JSON.stringify({ error:'Tournoi introuvable.' }));
@@ -1019,7 +1020,7 @@ if (req.method === 'PUT' && req.url === '/api/profile') {
   const tResultMatch = req.url.match(/^\/api\/tournaments\/([^/]+)\/result$/);
   if (req.method === 'POST' && tResultMatch) {
     try {
-      const { userId, matchId, winnerId, score1, score2 } = await parseBody(req);
+      const { userId, matchId, winnerId, score1, score2 } = req.body;
       const t = tournaments[tResultMatch[1]];
       if (!t) {
         res.writeHead(404); return res.end(JSON.stringify({ error:'Tournoi introuvable.' }));
@@ -1086,7 +1087,7 @@ if (req.method === 'PUT' && req.url === '/api/profile') {
   const tDelMatch = req.url.match(/^\/api\/tournaments\/([^/]+)$/);
   if (req.method === 'DELETE' && tDelMatch) {
     try {
-      const { userId } = await parseBody(req);
+      const { userId } = req.body;
       const t = tournaments[tDelMatch[1]];
       if (!t) {
         res.writeHead(404); return res.end(JSON.stringify({ error:'Tournoi introuvable.' }));
@@ -1140,7 +1141,6 @@ if (req.method === 'PUT' && req.url === '/api/profile') {
 const io = new Server(server, { cors: { origin:'*', methods:['GET','POST'] } });
 
 const rooms        = {};
-const leaderboard  = {};
 const socketToName = {};
 const nameToSocket = {};
 const socketToUser = {};
@@ -1257,21 +1257,27 @@ const advanceUnoTurn = (g, steps = 1) => {
 io.on('connection', (socket) => {
   console.log(`[+] ${socket.id}`);
 
-  socket.on('identify', ({ userId, username }) => {
-    if (userId)   { socketToUser[socket.id] = String(userId); socket.join(`user-${userId}`); }
+  socket.on('identify', ({ username, token } = {}) => {
+    const user = findUserBySession(token);
+    if (user) { socketToUser[socket.id] = String(user.id); socket.join(`user-${user.id}`); }
     if (username) { socketToName[socket.id] = username; nameToSocket[username] = socket.id; }
   });
 
   // ─── Groupes ───
-  socket.on('group-subscribe',   ({ groupId }) => groupId && socket.join(`group-${groupId}`));
+  socket.on('group-subscribe',   ({ groupId }) => {
+    const isMember = groups[groupId]?.members.some(m => String(m.id) === socketToUser[socket.id]);
+    if (isMember) socket.join(`group-${groupId}`);
+  });
   socket.on('group-unsubscribe', ({ groupId }) => groupId && socket.leave(`group-${groupId}`));
 
   socket.on('group-message', (data) => {
-    const { groupId, userId, username, avatar, text, media } = data;
+    const { groupId, text, media } = data;
+    const userId = socketToUser[socket.id];
     const group = groups[groupId];
     if (!group) return;
     const member = group.members.find(m => String(m.id) === String(userId));
     if (!member) return;
+    const { username, avatar } = member;
     if (group.chatLocked && !group.admins.includes(String(userId))) {
       socket.emit('group-message-error', { groupId, error:'🔒 Le chat est verrouillé.' });
       return;
@@ -1296,7 +1302,7 @@ io.on('connection', (socket) => {
   // ─── Direct Messages (DM) ───
   socket.on('dm-send', (data) => {
     const { fromId, toId, fromName, fromAvatar, text } = data;
-    if (!text || !fromId || !toId) return;
+    if (!text || !toId || String(fromId) !== socketToUser[socket.id]) return;
     
     const convId = [String(fromId), String(toId)].sort().join('_');
     
@@ -1398,6 +1404,7 @@ io.on('connection', (socket) => {
   });
   socket.on('update-leaderboard', d => {
     leaderboard[d.name] = d;
+    store.persist('leaderboard');
     const sorted = Object.values(leaderboard).sort((a, b) => b.elo - a.elo).slice(0, 20);
     io.emit('leaderboard-update', { players: sorted });
   });
@@ -1530,8 +1537,33 @@ io.on('connection', (socket) => {
 });
 
 const PORT = process.env.PORT || 3001;
-server.listen(PORT, () => {
-  console.log(`\n🚀 ArenaLink Server → http://localhost:${PORT}`);
-  console.log(`   📁 Data : ${DATA_DIR}`);
-  console.log(`   👥 ${Object.keys(users).length} users · ${Object.keys(groups).length} groups · ${Object.keys(tournaments).length} tournaments\n`);
+
+const start = async () => {
+  const mode = await store.init();
+  Object.values(groups).forEach(ensureGroupShape);
+  await prepareDemo(store);
+  await store.flush();
+  server.listen(PORT, () => {
+    console.log(`ArenaLink : port ${PORT}, stockage ${mode}`);
+    console.log(`${Object.keys(users).length} comptes, ${Object.keys(groups).length} groupes, ${Object.keys(tournaments).length} tournois`);
+    if (mode !== 'PostgreSQL' && process.env.RENDER) {
+      console.warn('DATABASE_URL absent : les comptes seront effacés au prochain redémarrage.');
+    }
+  });
+};
+
+// Render envoie SIGTERM avant d'arrêter le serveur : on termine les sauvegardes
+let stopping = false;
+const stop = async () => {
+  if (stopping) return;
+  stopping = true;
+  try { await store.close(); } catch (e) { console.error(e.message); }
+  process.exit(0);
+};
+process.on('SIGTERM', stop);
+process.on('SIGINT', stop);
+
+start().catch((e) => {
+  console.error('Démarrage impossible :', e.message);
+  process.exit(1);
 });

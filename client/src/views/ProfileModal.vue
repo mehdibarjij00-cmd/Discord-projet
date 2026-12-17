@@ -1,4 +1,5 @@
 <script setup>
+import { API } from '../api';
 import { ref, computed } from 'vue';
 
 const props = defineProps({
@@ -59,7 +60,7 @@ const save = async () => {
     console.log('[Profil] Sauvegarde, userId =', userId, profileData);
 
     if (userId) {
-        const res = await fetch(`${import.meta.env.VITE_API_URL}/api/profile`, 
+        const res = await fetch(`${API}/api/profile`, 
          {        method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -186,3 +186,14 @@ Les événements Socket.IO utilisés :
 ## 📄 Licence
 
 Ce projet est sous licence MIT. Voir le fichier [LICENSE](LICENSE) pour plus de détails.
+
+---
+
+## Base de données
+
+Le serveur choisit son stockage au démarrage :
+
+- `DATABASE_URL` défini : PostgreSQL. Les comptes, groupes et messages restent après un redémarrage.
+- `DATABASE_URL` absent : fichiers JSON dans `server/data`, pour le développement local.
+
+Compte de démonstration, remis à neuf à chaque démarrage : `demo@arenalink.demo` / `demo123`.

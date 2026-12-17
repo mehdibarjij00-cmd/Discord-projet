@@ -8,14 +8,9 @@ import CreateGroupModal  from './views/CreateGroupModal.vue';
 import GroupSettingsModal from './views/GroupSettingsModal.vue';
 import JoinGroupModal    from './views/Joingroupmodal.vue';
 import Tournaments       from './views/Tournaments.vue';
+import { API, clearSession } from './api';
 
 const Swal = window.Swal;
-// const API = import.meta.env.VITE_API_URL;
-
-const API = import.meta.env.VITE_API_URL
-  || (window.location.hostname === 'arenalink-client.onrender.com'
-      ? 'https://arenalink-server.onrender.com'
-      : 'http://localhost:3001');
 
 
 
@@ -23,6 +18,15 @@ const API = import.meta.env.VITE_API_URL
 // SOCKET.IO
 // ============================================================
 const socket = io(API, { autoConnect: false });
+
+// À chaque connexion (et reconnexion après une coupure) : s'identifier, puis rouvrir le groupe actif
+socket.on('connect', () => {
+  socket.emit('identify', {
+    username: currentUser.value.name,
+    token:    localStorage.getItem('token'),
+  });
+  if (activeGroupId.value) socket.emit('group-subscribe', { groupId: activeGroupId.value });
+});
 
 // ============================================================
 // ÉTATS GLOBAUX
@@ -587,10 +591,6 @@ const handleLogin = async (userData) => {
   localStorage.setItem('user', JSON.stringify(currentUser.value));
 
   socket.connect();
-  socket.emit('identify', {
-    userId:   currentUser.value.id,
-    username: currentUser.value.name,
-  });
 
   await loadGroups();
   await loadDmConversations();
@@ -599,17 +599,15 @@ const handleLogin = async (userData) => {
 onMounted(async () => {
   // 🔑 Restaurer la session si l'utilisateur s'était déjà connecté
   const saved = localStorage.getItem('user');
-  if (saved) {
+  if (saved && !localStorage.getItem('token')) {
+    clearSession(); // ancienne session, sans jeton
+  } else if (saved) {
     try {
       const userData = JSON.parse(saved);
       if (userData?.id) {
         currentUser.value = { ...currentUser.value, ...userData };
         isAuthenticated.value = true;
         socket.connect();
-        socket.emit('identify', {
-          userId:   currentUser.value.id,
-          username: currentUser.value.name,
-        });
         await loadGroups();
         await loadDmConversations();
       }
